@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""X 每日看板本地服务：托管前端 + 调用 twitterapi.io 抓取 + 归一化 + 内存缓存。
+"""X 每日看板本地服务：托管前端 + 获取公开数据 + 归一化 + 内存缓存。
 
 零第三方依赖，仅用标准库。启动：
     TWITTERAPI_KEY=xxx python3 server.py
 环境变量：
-    TWITTERAPI_KEY  twitterapi.io API key（必填，控制台 Dashboard 获取）
+    SORSA_API_KEY   可选，优先使用 Sorsa 只读接口。每次刷新每个账号最多一页，资料另计
+    TWITTERAPI_KEY  未设置 SORSA_API_KEY 时使用的旧密钥
     PORT            本服务端口，默认 8787
     CACHE_TTL       拉取结果缓存秒数，默认 900
     MAX_PER_USER    每个账号展示上限，默认 3（越大越费额度）
@@ -26,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PUBLIC = os.path.join(ROOT, "public")
+SORSA_API_KEY = os.environ.get("SORSA_API_KEY", "").strip()
 TWITTERAPI_KEY = os.environ.get("TWITTERAPI_KEY", "").strip()
 TWITTERAPI_BASE = "https://api.twitterapi.io"
 PORT = int(os.environ.get("PORT", "8787"))
@@ -126,8 +128,64 @@ def _http_hint(e):
     return "twitterapi.io HTTP %d：%s" % (e.code, body)
 
 
+def _sorsa_request(path, payload=None):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request("https://api.sorsa.io/v3/" + path, data=data)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    req.add_unredirected_header("ApiKey", SORSA_API_KEY)
+    _rate_wait()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            body = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 402, 403):
+            raise FatalFetchError("请检查 SORSA_API_KEY 和账户余额（HTTP %d）" % exc.code) from exc
+        raise
+    except ValueError:
+        raise ValueError("Sorsa 请求或返回格式异常") from None
+    if not isinstance(body, dict):
+        raise ValueError("Sorsa 返回格式异常")
+    return body
+
+
+def _sorsa_feed(handle):
+    username = handle.lstrip("@")
+    body = _sorsa_request("user-tweets", {"username": username, "type": "posts", "with_replies": False})
+    if not isinstance(body.get("tweets"), list):
+        raise ValueError("Sorsa 未返回推文列表")
+    rows = []
+    seen = set()
+    for post in body["tweets"]:
+        text = (post.get("full_text") or "").strip()
+        tid = str(post.get("id") or "")
+        if not text or not tid.isdigit() or tid in seen:
+            continue
+        if post.get("is_reply") or post.get("retweeted_status") or text.startswith("RT @"):
+            continue
+        seen.add(tid)
+        user = post.get("user") or {}
+        author = user.get("username") or username
+        rows.append({
+            "id": tid, "text": text, "createdAt": post.get("created_at"),
+            "url": "https://x.com/%s/status/%s" % (author, tid),
+            "author": {"userName": author, "name": user.get("display_name"),
+                       "profilePicture": user.get("profile_image_url")},
+            "likeCount": post.get("likes_count"), "retweetCount": post.get("retweet_count"),
+            "replyCount": post.get("reply_count"),
+        })
+    return rows[:MAX_PER_USER]
+
+
 def _fetch_user(handle):
     """拉取单账号最新推文，遇 429 自动退避重试。返回 (handle, tweets|异常)。"""
+    if SORSA_API_KEY:
+        try:
+            return handle, _sorsa_feed(handle)
+        except FatalFetchError:
+            raise
+        except Exception as exc:
+            return handle, exc
     url = (TWITTERAPI_BASE + "/twitter/user/last_tweets?"
            + urllib.parse.urlencode({"userName": handle, "includeReplies": "false"}))
     req = urllib.request.Request(url, headers={"x-api-key": TWITTERAPI_KEY,
@@ -190,6 +248,27 @@ _profiles_lock = threading.Lock()
 
 def _fetch_profile(handle):
     """拉取单账号资料（粉丝数/头像/简介/存在性）。返回 dict。"""
+    if SORSA_API_KEY:
+        try:
+            d = _sorsa_request("info?" + urllib.parse.urlencode({"username": handle.lstrip("@")}))
+            if not d.get("username"):
+                raise ValueError("Sorsa 账号资料缺少用户名")
+            return {
+                "handle": d["username"], "exists": True, "name": d.get("display_name") or handle,
+                "desc": d.get("description") or "",
+                "avatar": (d.get("profile_image_url") or "").replace("_normal", ""),
+                "followers": d.get("followers_count") or 0, "following": d.get("followings_count") or 0,
+                "tweets": d.get("tweets_count") or 0, "verified": bool(d.get("verified")),
+                "protected": bool(d.get("protected")),
+            }
+        except FatalFetchError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return {"handle": handle, "exists": False}
+            return {"handle": handle, "exists": None, "error": "Sorsa HTTP %d" % exc.code}
+        except Exception as exc:
+            return {"handle": handle, "exists": None, "error": str(exc)}
     url = (TWITTERAPI_BASE + "/twitter/user/info?"
            + urllib.parse.urlencode({"userName": handle}))
     req = urllib.request.Request(url, headers={"x-api-key": TWITTERAPI_KEY,
@@ -276,13 +355,13 @@ def start_profiles(force=False):
 
 
 def fetch_feed():
-    """并发（受全局限速约束）调用 twitterapi.io 抓取全部账号，归一化为条目列表。
+    """并发（受全局限速约束）抓取全部账号，归一化为条目列表。
 
     CONCURRENCY 个线程并行，REQUEST_INTERVAL 控制两次请求最小间隔做安全垫。
     单账号失败不影响其他账号；余额/鉴权类致命错误会中止整轮。增量入库随进度填充。
     """
-    if not TWITTERAPI_KEY:
-        raise RuntimeError("未设置 TWITTERAPI_KEY；请用 TWITTERAPI_KEY=xxx python3 server.py 启动")
+    if not (SORSA_API_KEY or TWITTERAPI_KEY):
+        raise RuntimeError("请设置 SORSA_API_KEY 或 TWITTERAPI_KEY")
 
     rows = []
     errors = []
@@ -536,8 +615,9 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("X 每日看板运行中：http://localhost:%d" % PORT)
-    print("数据源：twitterapi.io  缓存 %ds  并发 %d  间隔 %.2fs" % (CACHE_TTL, CONCURRENCY, REQUEST_INTERVAL))
+    provider = "Sorsa" if SORSA_API_KEY else "twitterapi.io"
+    print("数据源：%s  缓存 %ds  并发 %d  间隔 %.2fs" % (provider, CACHE_TTL, CONCURRENCY, REQUEST_INTERVAL))
     print("追踪账号数：%d  每号上限 %d 条" % (len(ALL_HANDLES), MAX_PER_USER))
-    if not TWITTERAPI_KEY:
-        print("⚠ 未设置 TWITTERAPI_KEY——刷新时会报错。用 TWITTERAPI_KEY=xxx python3 server.py 启动")
+    if not (SORSA_API_KEY or TWITTERAPI_KEY):
+        print("⚠ 请设置 SORSA_API_KEY 或 TWITTERAPI_KEY 后再刷新")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
